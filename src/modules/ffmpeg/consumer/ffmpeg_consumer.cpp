@@ -20,6 +20,7 @@
  */
 
 #include "ffmpeg_consumer.h"
+#include "ffmpeg_consumer_options.h"
 
 #include "../util/av_assert.h"
 #include "../util/av_util.h"
@@ -66,70 +67,135 @@ extern "C" {
 
 #include <tbb/concurrent_queue.h>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_for_each.h>
 #include <tbb/parallel_invoke.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
+#include <vector>
 
 namespace caspar { namespace ffmpeg {
 
-// TODO multiple output streams
 // TODO multiple output files
 // TODO run video filter, video encoder, audio filter, audio encoder in separate threads.
 // TODO realtime with smaller buffer?
 
+namespace {
+
+// Removes every `metadata` option (`key=value`) and applies it to `dict`.
+void take_metadata(option_list& options, AVDictionary** dict)
+{
+    option_list rest;
+
+    for (auto& p : options) {
+        if (p.first != "metadata") {
+            rest.push_back(std::move(p));
+            continue;
+        }
+
+        const auto eq = p.second.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            CASPAR_THROW_EXCEPTION(ffmpeg_error_t() << boost::errinfo_errno(EINVAL)
+                                                    << msg_info_t("invalid metadata option: " + p.second));
+        }
+        FF(av_dict_set(dict, p.second.substr(0, eq).c_str(), p.second.substr(eq + 1).c_str(), 0));
+    }
+
+    options = std::move(rest);
+}
+
+std::string describe_channel_layout(const AVChannelLayout& layout)
+{
+    char buf[128] = {};
+    if (av_channel_layout_describe(&layout, buf, sizeof(buf)) < 0) {
+        return "unknown";
+    }
+    return buf;
+}
+
+} // namespace
+
+// One encoder fed by one output pad of a filter graph.
 struct Stream
 {
-    std::shared_ptr<AVFilterGraph> graph  = nullptr;
-    AVFilterContext*               sink   = nullptr;
-    AVFilterContext*               source = nullptr;
+    std::string                     specifier; // e.g. "a:1", as in the FFmpeg CLI
+    AVFilterContext*                sink  = nullptr;
+    const AVCodec*                  codec = nullptr;
+    std::shared_ptr<AVCodecContext> enc   = nullptr;
+    AVStream*                       st    = nullptr;
 
-    std::shared_ptr<AVCodecContext> enc = nullptr;
-    AVStream*                       st  = nullptr;
+    option_list           options;       // options pending until the encoder is opened
+    std::set<std::string> specific_keys; // option names that came from `:a:N` rather than `:a`
 
-    Stream(AVFormatContext*                    oc,
-           std::string                         suffix,
-           AVCodecID                           codec_id,
-           const core::video_format_desc&      format_desc,
-           bool                                realtime,
-           common::bit_depth                   depth,
-           std::map<std::string, std::string>& options)
+    // Filter frames collected for this stream since the last encode pass.
+    std::vector<std::shared_ptr<AVFrame>> pending;
+    bool                                  pending_eof = false;
+    bool                                  flushed     = false;
+
+    void encode(const std::function<void(std::shared_ptr<AVPacket>)>& cb)
     {
-        std::map<std::string, std::string> stream_options;
+        auto frames = std::move(pending);
+        pending.clear();
 
-        {
-            auto tmp = std::move(options);
-            for (auto& p : tmp) {
-                if (boost::algorithm::ends_with(p.first, suffix)) {
-                    const auto key = p.first.substr(0, p.first.size() - suffix.size());
-                    stream_options.emplace(key, std::move(p.second));
-                } else {
-                    options.insert(std::move(p));
-                }
-            }
+        for (auto& frame : frames) {
+            FF(avcodec_send_frame(enc.get(), frame.get()));
+            receive_packets(cb);
         }
 
-        std::string filter_spec = "";
-        {
-            const auto it = stream_options.find("filter");
-            if (it != stream_options.end()) {
-                filter_spec = std::move(it->second);
-                stream_options.erase(it);
-            }
+        if (pending_eof && !flushed) {
+            flushed = true;
+            FF(avcodec_send_frame(enc.get(), nullptr));
+            receive_packets(cb);
         }
+    }
 
-        auto codec = avcodec_find_encoder(codec_id);
-        {
-            const auto it = stream_options.find("codec");
-            if (it != stream_options.end()) {
-                codec = avcodec_find_encoder_by_name(it->second.c_str());
-                stream_options.erase(it);
+  private:
+    void receive_packets(const std::function<void(std::shared_ptr<AVPacket>)>& cb)
+    {
+        while (true) {
+            auto pkt = alloc_packet();
+            int  ret = avcodec_receive_packet(enc.get(), pkt.get());
+            if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+                return;
             }
+            FF_RET(ret, "avcodec_receive_packet");
+            pkt->stream_index = st->index;
+            av_packet_rescale_ts(pkt.get(), enc->time_base, st->time_base);
+            cb(std::move(pkt));
         }
+    }
+};
 
-        if (!codec) {
-            FF_RET(AVERROR(EINVAL), "avcodec_find_encoder");
+// One filter graph for a media type together with the streams built from each of its output pads.
+// Mirrors the FFmpeg CLI, where `-filter:a asplit=2[o0][o1]` produces two independent audio streams.
+struct StreamGroup
+{
+    AVMediaType                    type;
+    std::shared_ptr<AVFilterGraph> graph  = nullptr;
+    AVFilterContext*               source = nullptr;
+    std::vector<Stream>            streams;
+
+    StreamGroup(AVFormatContext*               oc,
+                AVMediaType                    type,
+                AVCodecID                      default_codec_id,
+                const core::video_format_desc& format_desc,
+                bool                           realtime,
+                common::bit_depth              depth,
+                option_list&                   options)
+        : type(type)
+    {
+        const std::string type_suffix = type == AVMEDIA_TYPE_VIDEO ? ":v" : ":a";
+        const std::string type_name   = type == AVMEDIA_TYPE_VIDEO ? "video" : "audio";
+
+        // `:v` / `:a` options apply to every stream of that type; `:v:N` / `:a:N` override them.
+        auto shared_options = take_options(options, type_suffix);
+
+        auto filter_spec = take_option(shared_options, "filter").value_or("");
+        if (filter_spec.empty()) {
+            filter_spec = type == AVMEDIA_TYPE_VIDEO ? "null" : "anull";
         }
 
         AVFilterInOut* outputs = nullptr;
@@ -148,16 +214,6 @@ struct Stream
             FF_RET(AVERROR(ENOMEM), "avfilter_graph_alloc");
         }
 
-        if (codec->type == AVMEDIA_TYPE_VIDEO) {
-            if (filter_spec.empty()) {
-                filter_spec = "null";
-            }
-        } else {
-            if (filter_spec.empty()) {
-                filter_spec = "anull";
-            }
-        }
-
         FF(avfilter_graph_parse2(graph.get(), filter_spec.c_str(), &inputs, &outputs));
 
         {
@@ -168,7 +224,12 @@ struct Stream
                                                         << msg_info_t("invalid filter graph input count"));
             }
 
-            if (codec->type == AVMEDIA_TYPE_VIDEO) {
+            if (avfilter_pad_get_type(cur->filter_ctx->input_pads, cur->pad_idx) != type) {
+                CASPAR_THROW_EXCEPTION(ffmpeg_error_t() << boost::errinfo_errno(EINVAL)
+                                                        << msg_info_t("invalid filter input media type"));
+            }
+
+            if (type == AVMEDIA_TYPE_VIDEO) {
                 const auto sar = boost::rational<int>(format_desc.square_width, format_desc.square_height) /
                                  boost::rational<int>(format_desc.width, format_desc.height);
 
@@ -184,8 +245,7 @@ struct Stream
 
                 FF(avfilter_graph_create_filter(
                     &source, avfilter_get_by_name("buffer"), name.c_str(), args.c_str(), nullptr, graph.get()));
-                FF(avfilter_link(source, 0, cur->filter_ctx, cur->pad_idx));
-            } else if (codec->type == AVMEDIA_TYPE_AUDIO) {
+            } else {
                 auto args = (boost::format("time_base=%d/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%#x") % 1 %
                              format_desc.audio_sample_rate % format_desc.audio_sample_rate % AV_SAMPLE_FMT_S32 %
                              get_channel_layout_mask_for_channels(format_desc.audio_channels))
@@ -194,153 +254,229 @@ struct Stream
 
                 FF(avfilter_graph_create_filter(
                     &source, avfilter_get_by_name("abuffer"), name.c_str(), args.c_str(), nullptr, graph.get()));
-                FF(avfilter_link(source, 0, cur->filter_ctx, cur->pad_idx));
-            } else {
-                CASPAR_THROW_EXCEPTION(ffmpeg_error_t() << boost::errinfo_errno(EINVAL)
-                                                        << msg_info_t("invalid filter input media type"));
             }
+            FF(avfilter_link(source, 0, cur->filter_ctx, cur->pad_idx));
         }
 
-        if (codec->type == AVMEDIA_TYPE_VIDEO) {
-            // TODO codec->profiles
-            // TODO codec->supported_framerates
-            sink = create_buffersink(graph.get(), "out", get_supported_pixel_formats(nullptr, codec));
-        } else if (codec->type == AVMEDIA_TYPE_AUDIO) {
-            // TODO codec->profiles
-            sink = create_abuffersink(graph.get(),
-                                      "out",
-                                      get_supported_sample_formats(nullptr, codec),
-                                      get_supported_sample_rates(nullptr, codec),
-                                      get_supported_channel_layouts(nullptr, codec));
-        } else {
+        std::vector<AVFilterInOut*> output_pads;
+        for (auto cur = outputs; cur; cur = cur->next) {
+            output_pads.push_back(cur);
+        }
+
+        if (output_pads.empty()) {
             CASPAR_THROW_EXCEPTION(ffmpeg_error_t()
-                                   << boost::errinfo_errno(EINVAL) << msg_info_t("invalid output media type"));
+                                   << boost::errinfo_errno(EINVAL)
+                                   << msg_info_t("filter graph has no " + type_name + " output pads (-filter" +
+                                                 type_suffix + " " + filter_spec + ")"));
         }
-        {
-            const auto cur = outputs;
 
-            if (!cur || cur->next) {
-                CASPAR_THROW_EXCEPTION(ffmpeg_error_t() << boost::errinfo_errno(EINVAL)
-                                                        << msg_info_t("invalid filter graph output count"));
+        // One stream per unconnected output pad, in pad order.
+        for (std::size_t n = 0; n < output_pads.size(); ++n) {
+            const auto cur = output_pads[n];
+
+            Stream stream;
+            stream.specifier = type_suffix.substr(1) + ":" + std::to_string(n);
+
+            if (avfilter_pad_get_type(cur->filter_ctx->output_pads, cur->pad_idx) != type) {
+                CASPAR_THROW_EXCEPTION(ffmpeg_error_t()
+                                       << boost::errinfo_errno(EINVAL)
+                                       << msg_info_t("filter graph output pad " + std::to_string(n) + " (" +
+                                                     stream.specifier + ") is not " + type_name));
             }
 
-            if (avfilter_pad_get_type(cur->filter_ctx->output_pads, cur->pad_idx) != codec->type) {
-                CASPAR_THROW_EXCEPTION(ffmpeg_error_t() << boost::errinfo_errno(EINVAL)
-                                                        << msg_info_t("invalid filter output media type"));
+            auto specific_options = take_options(options, type_suffix + ":" + std::to_string(n));
+            for (auto& p : specific_options) {
+                stream.specific_keys.insert(p.first);
+            }
+            stream.options = shared_options;
+            stream.options.insert(stream.options.end(),
+                                  std::make_move_iterator(specific_options.begin()),
+                                  std::make_move_iterator(specific_options.end()));
+
+            const auto codec_name = take_option(stream.options, "codec");
+            stream.codec =
+                codec_name ? avcodec_find_encoder_by_name(codec_name->c_str()) : avcodec_find_encoder(default_codec_id);
+
+            if (!stream.codec) {
+                CASPAR_THROW_EXCEPTION(ffmpeg_error_t()
+                                       << boost::errinfo_errno(EINVAL)
+                                       << boost::errinfo_api_function("avcodec_find_encoder")
+                                       << msg_info_t("encoder not found for stream " + stream.specifier +
+                                                     (codec_name ? ": " + *codec_name : std::string())));
             }
 
-            FF(avfilter_link(cur->filter_ctx, cur->pad_idx, sink, 0));
+            if (stream.codec->type != type) {
+                CASPAR_THROW_EXCEPTION(ffmpeg_error_t()
+                                       << boost::errinfo_errno(EINVAL)
+                                       << msg_info_t(std::string(stream.codec->name) + " is not a " + type_name +
+                                                     " encoder (stream " + stream.specifier + ")"));
+            }
+
+            const auto sink_name = "out_" + std::to_string(n);
+            if (type == AVMEDIA_TYPE_VIDEO) {
+                // TODO codec->profiles
+                // TODO codec->supported_framerates
+                stream.sink = create_buffersink(
+                    graph.get(), sink_name.c_str(), get_supported_pixel_formats(nullptr, stream.codec));
+            } else {
+                // TODO codec->profiles
+                stream.sink = create_abuffersink(graph.get(),
+                                                 sink_name.c_str(),
+                                                 get_supported_sample_formats(nullptr, stream.codec),
+                                                 get_supported_sample_rates(nullptr, stream.codec),
+                                                 get_supported_channel_layouts(nullptr, stream.codec));
+            }
+
+            FF(avfilter_link(cur->filter_ctx, cur->pad_idx, stream.sink, 0));
+
+            streams.push_back(std::move(stream));
         }
 
         FF(avfilter_graph_config(graph.get(), nullptr));
 
-        st = avformat_new_stream(oc, nullptr);
-        if (!st) {
-            FF_RET(AVERROR(ENOMEM), "avformat_new_stream");
-        }
-
-        enc = std::shared_ptr<AVCodecContext>(avcodec_alloc_context3(codec),
-                                              [](AVCodecContext* ptr) { avcodec_free_context(&ptr); });
-
-        if (!enc) {
-            FF_RET(AVERROR(ENOMEM), "avcodec_alloc_context3")
-        }
-
-        if (codec->type == AVMEDIA_TYPE_VIDEO) {
-            st->time_base = av_inv_q(av_buffersink_get_frame_rate(sink));
-
-            // Ensure the frame_rate is set in a way that rtmp will find it
-            st->avg_frame_rate = av_buffersink_get_frame_rate(sink);
-
-            enc->width               = av_buffersink_get_w(sink);
-            enc->height              = av_buffersink_get_h(sink);
-            enc->framerate           = av_buffersink_get_frame_rate(sink);
-            enc->sample_aspect_ratio = av_buffersink_get_sample_aspect_ratio(sink);
-            enc->time_base           = st->time_base;
-            enc->pix_fmt             = static_cast<AVPixelFormat>(av_buffersink_get_format(sink));
-        } else if (codec->type == AVMEDIA_TYPE_AUDIO) {
-            st->time_base = {1, av_buffersink_get_sample_rate(sink)};
-
-            enc->sample_fmt  = static_cast<AVSampleFormat>(av_buffersink_get_format(sink));
-            enc->sample_rate = av_buffersink_get_sample_rate(sink);
-            enc->time_base   = st->time_base;
-
-            FF(av_buffersink_get_ch_layout(sink, &enc->ch_layout));
-
-        } else {
-            // TODO
-        }
-
-        if (realtime && codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) {
-            enc->thread_type = FF_THREAD_SLICE;
-        }
-
-        if (oc->oformat->flags & AVFMT_GLOBALHEADER) {
-            enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-        }
-
-        auto dict = to_dict(std::move(stream_options));
-        CASPAR_SCOPE_EXIT { av_dict_free(&dict); };
-        FF(avcodec_open2(enc.get(), codec, &dict));
-        for (auto& p : to_map(&dict)) {
-            options[p.first] = p.second + suffix;
-        }
-
-        FF(avcodec_parameters_from_context(st->codecpar, enc.get()));
-
-        if (codec->type == AVMEDIA_TYPE_AUDIO && !(codec->capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE)) {
-            av_buffersink_set_frame_size(sink, enc->frame_size);
+        for (auto& stream : streams) {
+            open_stream(oc, stream, realtime, type_suffix, options);
         }
     }
 
-    void send(std::tuple<core::const_frame, std::int64_t, std::int64_t>& data,
-              const core::video_format_desc&                             format_desc,
-              std::function<void(std::shared_ptr<AVPacket>)>             cb)
+    // Feeds frame N (or EOF) into the filter graph and collects every filtered frame that each
+    // output pad can already deliver. Must not run concurrently with other graph access.
+    void push(const std::tuple<core::const_frame, std::int64_t, std::int64_t>& data,
+              const core::video_format_desc&                                   format_desc)
     {
-        std::shared_ptr<AVFrame>  frame;
-        std::shared_ptr<AVPacket> pkt;
-
-        const auto [in_frame, video_pts, audio_pts] = data;
+        const auto& [in_frame, video_pts, audio_pts] = data;
 
         if (in_frame) {
-            if (enc->codec_type == AVMEDIA_TYPE_VIDEO) {
+            std::shared_ptr<AVFrame> frame;
+            if (type == AVMEDIA_TYPE_VIDEO) {
                 frame      = make_av_video_frame(in_frame, format_desc);
                 frame->pts = video_pts;
-            } else if (enc->codec_type == AVMEDIA_TYPE_AUDIO) {
+            } else {
                 frame      = make_av_audio_frame(in_frame, format_desc);
                 frame->pts = audio_pts;
-            } else {
-                // TODO
             }
             FF(av_buffersrc_write_frame(source, frame.get()));
         } else {
             FF(av_buffersrc_close(source, AV_NOPTS_VALUE, 0));
         }
 
-        while (true) {
-            pkt     = alloc_packet();
-            int ret = avcodec_receive_packet(enc.get(), pkt.get());
-
-            if (ret == AVERROR(EAGAIN)) {
-                frame = alloc_frame();
-                ret   = av_buffersink_get_frame(sink, frame.get());
+        for (auto& stream : streams) {
+            while (!stream.pending_eof) {
+                auto frame = alloc_frame();
+                int  ret   = av_buffersink_get_frame(stream.sink, frame.get());
                 if (ret == AVERROR(EAGAIN)) {
-                    return;
+                    break;
                 }
                 if (ret == AVERROR_EOF) {
-                    FF(avcodec_send_frame(enc.get(), nullptr));
-                } else {
-                    FF_RET(ret, "av_buffersink_get_frame");
-                    FF(avcodec_send_frame(enc.get(), frame.get()));
+                    stream.pending_eof = true;
+                    break;
                 }
-            } else if (ret == AVERROR_EOF) {
-                return;
-            } else {
-                FF_RET(ret, "avcodec_receive_packet");
-                pkt->stream_index = st->index;
-                av_packet_rescale_ts(pkt.get(), enc->time_base, st->time_base);
-                cb(std::move(pkt));
+                FF_RET(ret, "av_buffersink_get_frame");
+                stream.pending.push_back(std::move(frame));
             }
+        }
+    }
+
+    // Encodes the collected frames of every stream. Encoders are independent, so they run in
+    // parallel; packets of one stream are still produced in order.
+    void encode(const std::function<void(std::shared_ptr<AVPacket>)>& cb)
+    {
+        if (streams.size() == 1) {
+            streams.front().encode(cb);
+            return;
+        }
+        tbb::parallel_for_each(streams.begin(), streams.end(), [&](Stream& stream) { stream.encode(cb); });
+    }
+
+    void send(const std::tuple<core::const_frame, std::int64_t, std::int64_t>& data,
+              const core::video_format_desc&                                   format_desc,
+              const std::function<void(std::shared_ptr<AVPacket>)>&            cb)
+    {
+        push(data, format_desc);
+        encode(cb);
+    }
+
+  private:
+    static void open_stream(AVFormatContext*   oc,
+                            Stream&            stream,
+                            bool               realtime,
+                            const std::string& type_suffix,
+                            option_list&       unused_options)
+    {
+        stream.st = avformat_new_stream(oc, nullptr);
+        if (!stream.st) {
+            FF_RET(AVERROR(ENOMEM), "avformat_new_stream");
+        }
+
+        stream.enc = std::shared_ptr<AVCodecContext>(avcodec_alloc_context3(stream.codec),
+                                                     [](AVCodecContext* ptr) { avcodec_free_context(&ptr); });
+
+        if (!stream.enc) {
+            FF_RET(AVERROR(ENOMEM), "avcodec_alloc_context3")
+        }
+
+        auto& enc  = *stream.enc;
+        auto  sink = stream.sink;
+        auto  st   = stream.st;
+
+        if (stream.codec->type == AVMEDIA_TYPE_VIDEO) {
+            st->time_base = av_inv_q(av_buffersink_get_frame_rate(sink));
+
+            // Ensure the frame_rate is set in a way that rtmp will find it
+            st->avg_frame_rate = av_buffersink_get_frame_rate(sink);
+
+            enc.width               = av_buffersink_get_w(sink);
+            enc.height              = av_buffersink_get_h(sink);
+            enc.framerate           = av_buffersink_get_frame_rate(sink);
+            enc.sample_aspect_ratio = av_buffersink_get_sample_aspect_ratio(sink);
+            enc.time_base           = st->time_base;
+            enc.pix_fmt             = static_cast<AVPixelFormat>(av_buffersink_get_format(sink));
+        } else {
+            st->time_base = {1, av_buffersink_get_sample_rate(sink)};
+
+            enc.sample_fmt  = static_cast<AVSampleFormat>(av_buffersink_get_format(sink));
+            enc.sample_rate = av_buffersink_get_sample_rate(sink);
+            enc.time_base   = st->time_base;
+
+            FF(av_buffersink_get_ch_layout(sink, &enc.ch_layout));
+        }
+
+        if (realtime && stream.codec->capabilities & AV_CODEC_CAP_SLICE_THREADS) {
+            enc.thread_type = FF_THREAD_SLICE;
+        }
+
+        if (oc->oformat->flags & AVFMT_GLOBALHEADER) {
+            enc.flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        }
+
+        take_metadata(stream.options, &st->metadata);
+
+        auto dict = to_dict(to_option_map(stream.options));
+        CASPAR_SCOPE_EXIT { av_dict_free(&dict); };
+
+        const int ret = avcodec_open2(&enc, stream.codec, &dict);
+        if (ret < 0) {
+            auto info = std::string("failed to open encoder ") + stream.codec->name + " for stream " + stream.specifier;
+            if (stream.codec->type == AVMEDIA_TYPE_AUDIO) {
+                info += " (" + describe_channel_layout(enc.ch_layout) + ", " + std::to_string(enc.sample_rate) +
+                        " Hz, " + av_get_sample_fmt_name(enc.sample_fmt) + ")";
+            }
+            CASPAR_THROW_EXCEPTION(ffmpeg_error_t()
+                                   << boost::errinfo_api_function("avcodec_open2") << ffmpeg_errn_info(ret)
+                                   << boost::errinfo_errno(AVUNERROR(ret)) << msg_info_t(info));
+        }
+
+        for (auto& p : to_map(&dict)) {
+            const auto suffix = stream.specific_keys.count(p.first) ? ":" + stream.specifier : type_suffix;
+            unused_options.emplace_back(p.first + suffix, p.second);
+        }
+
+        // Carries initial_padding/trailing_padding so receivers can compensate encoder delay exactly.
+        FF(avcodec_parameters_from_context(st->codecpar, &enc));
+
+        if (stream.codec->type == AVMEDIA_TYPE_AUDIO &&
+            !(stream.codec->capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE)) {
+            av_buffersink_set_frame_size(sink, enc.frame_size);
         }
     }
 };
@@ -415,16 +551,7 @@ struct ffmpeg_consumer : public core::frame_consumer
 
         frame_thread_ = std::thread([=, this] {
             try {
-                std::map<std::string, std::string> options;
-                {
-                    static boost::regex opt_exp("-(?<NAME>[^\\s]+)(\\s+(?<VALUE>[^\\s]+))?");
-                    for (auto it = boost::sregex_iterator(args_.begin(), args_.end(), opt_exp);
-                         it != boost::sregex_iterator();
-                         ++it) {
-                        options[(*it)["NAME"].str().c_str()] =
-                            (*it)["VALUE"].matched ? (*it)["VALUE"].str().c_str() : "";
-                    }
-                }
+                auto options = parse_options(args_);
 
                 boost::filesystem::path full_path = path_;
 
@@ -445,14 +572,7 @@ struct ffmpeg_consumer : public core::frame_consumer
                 AVFormatContext* oc = nullptr;
 
                 {
-                    std::string format;
-                    {
-                        const auto format_it = options.find("format");
-                        if (format_it != options.end()) {
-                            format = std::move(format_it->second);
-                            options.erase(format_it);
-                        }
-                    }
+                    const auto format = take_option(options, "format").value_or("");
 
                     FF(avformat_alloc_output_context2(
                         &oc, nullptr, !format.empty() ? format.c_str() : nullptr, path_.c_str()));
@@ -460,37 +580,62 @@ struct ffmpeg_consumer : public core::frame_consumer
 
                 CASPAR_SCOPE_EXIT { avformat_free_context(oc); };
 
-                std::optional<Stream> video_stream;
+                std::optional<StreamGroup> video;
                 if (oc->oformat->video_codec != AV_CODEC_ID_NONE) {
-                    if (oc->oformat->video_codec == AV_CODEC_ID_H264 && options.find("preset:v") == options.end()) {
-                        options["preset:v"] = "veryfast";
+                    if (oc->oformat->video_codec == AV_CODEC_ID_H264 && !has_option(options, "preset:v")) {
+                        options.emplace_back("preset:v", "veryfast");
                     }
-                    video_stream.emplace(oc, ":v", oc->oformat->video_codec, format_desc, realtime_, depth_, options);
+                    video.emplace(
+                        oc, AVMEDIA_TYPE_VIDEO, oc->oformat->video_codec, format_desc, realtime_, depth_, options);
 
                     {
                         std::lock_guard<std::mutex> lock(state_mutex_);
-                        state_["file/fps"] = av_q2d(av_buffersink_get_frame_rate(video_stream->sink));
+                        state_["file/fps"] = av_q2d(av_buffersink_get_frame_rate(video->streams.front().sink));
                     }
                 }
 
-                std::optional<Stream> audio_stream;
+                std::optional<StreamGroup> audio;
                 if (oc->oformat->audio_codec != AV_CODEC_ID_NONE) {
-                    audio_stream.emplace(oc, ":a", oc->oformat->audio_codec, format_desc, realtime_, depth_, options);
+                    audio.emplace(
+                        oc, AVMEDIA_TYPE_AUDIO, oc->oformat->audio_codec, format_desc, realtime_, depth_, options);
+
+                    // The mpegts muxer aggregates small audio packets into one PES up to pes_payload_size
+                    // (default 2930 bytes, i.e. 90-180 ms of Opus), which forces large receiver jitter
+                    // buffers. Default to one PES per Opus packet unless the user chose otherwise.
+                    const bool has_opus = std::any_of(audio->streams.begin(), audio->streams.end(), [](auto& s) {
+                        return s.codec->id == AV_CODEC_ID_OPUS;
+                    });
+                    if (has_opus && std::string(oc->oformat->name) == "mpegts" &&
+                        !has_option(options, "pes_payload_size")) {
+                        options.emplace_back("pes_payload_size", "0");
+                    }
                 }
+
+                log_streams(video, audio);
+
+                take_metadata(options, &oc->metadata);
 
                 if (!(oc->oformat->flags & AVFMT_NOFILE)) {
                     // TODO (fix) interrupt_cb
-                    auto dict = to_dict(std::move(options));
+                    auto dict = to_dict(to_option_map(options));
                     CASPAR_SCOPE_EXIT { av_dict_free(&dict); };
                     FF(avio_open2(&oc->pb, full_path.string().c_str(), AVIO_FLAG_WRITE, nullptr, &dict));
-                    options = to_map(&dict);
+                    options.clear();
+                    for (auto& p : to_map(&dict)) {
+                        options.emplace_back(p.first, p.second);
+                    }
                 }
 
                 {
-                    auto dict = to_dict(std::move(options));
+                    // Muxer private options such as -pes_payload_size and -max_interleave_delta are
+                    // consumed here (AV_OPT_SEARCH_CHILDREN), exactly as with the ffmpeg CLI.
+                    auto dict = to_dict(to_option_map(options));
                     CASPAR_SCOPE_EXIT { av_dict_free(&dict); };
                     FF(avformat_write_header(oc, &dict));
-                    options = to_map(&dict);
+                    options.clear();
+                    for (auto& p : to_map(&dict)) {
+                        options.emplace_back(p.first, p.second);
+                    }
                 }
 
                 {
@@ -499,7 +644,14 @@ struct ffmpeg_consumer : public core::frame_consumer
                     }
                 }
 
-                tbb::concurrent_bounded_queue<std::shared_ptr<AVPacket>> packet_buffer;
+                // A null packet that is not `end` marks the end of one channel frame's packets.
+                struct packet_item
+                {
+                    std::shared_ptr<AVPacket> pkt;
+                    bool                      end = false;
+                };
+
+                tbb::concurrent_bounded_queue<packet_item> packet_buffer;
                 packet_buffer.set_capacity(realtime_ ? 1 : 128);
                 auto packet_thread = std::thread([&] {
                     try {
@@ -512,20 +664,32 @@ struct ffmpeg_consumer : public core::frame_consumer
 
                         std::map<int, int64_t> count;
 
-                        std::shared_ptr<AVPacket> pkt;
+                        packet_item item;
                         while (true) {
-                            packet_buffer.pop(pkt);
-                            if (!pkt) {
+                            packet_buffer.pop(item);
+                            if (item.end) {
                                 break;
                             }
-                            count[pkt->stream_index] += 1;
-                            FF(av_interleaved_write_frame(oc, pkt.get()));
+                            if (!item.pkt) {
+                                if (realtime_) {
+                                    // Release this frame's packets now: drain the interleaving queue in dts
+                                    // order, then flush what the muxer still buffers internally (e.g. a
+                                    // partially filled mpegts audio PES). Nothing waits for the next frame.
+                                    FF(av_interleaved_write_frame(oc, nullptr));
+                                    FF(av_write_frame(oc, nullptr));
+                                }
+                                continue;
+                            }
+                            count[item.pkt->stream_index] += 1;
+                            FF(av_interleaved_write_frame(oc, item.pkt.get()));
                         }
 
-                        auto video_st = video_stream ? video_stream->st : nullptr;
-                        auto audio_st = audio_stream ? audio_stream->st : nullptr;
+                        bool all_streams_written = true;
+                        for (unsigned n = 0; n < oc->nb_streams; ++n) {
+                            all_streams_written &= count[static_cast<int>(n)] > 0;
+                        }
 
-                        if ((!video_st || count[video_st->index]) && (!audio_st || count[audio_st->index])) {
+                        if (all_streams_written) {
                             FF(av_write_trailer(oc));
                         }
 
@@ -538,14 +702,13 @@ struct ffmpeg_consumer : public core::frame_consumer
                 CASPAR_SCOPE_EXIT
                 {
                     if (packet_thread.joinable()) {
-                        // TODO Is nullptr needed?
-                        packet_buffer.push(nullptr);
+                        packet_buffer.push({nullptr, true});
                         packet_buffer.abort();
                         packet_thread.join();
                     }
                 };
 
-                auto packet_cb = [&](std::shared_ptr<AVPacket>&& pkt) { packet_buffer.push(std::move(pkt)); };
+                auto packet_cb = [&](std::shared_ptr<AVPacket> pkt) { packet_buffer.push({std::move(pkt), false}); };
 
                 std::int64_t frame_number = 0;
                 while (true) {
@@ -559,22 +722,27 @@ struct ffmpeg_consumer : public core::frame_consumer
                     graph_->set_value("input",
                                       static_cast<double>(frame_buffer_.size() + 0.001) / frame_buffer_.capacity());
 
+                    // Frame N's video and every audio stream are filtered and encoded in this one pass,
+                    // so all of them leave in the same latency window.
                     caspar::timer frame_timer;
                     tbb::parallel_invoke(
                         [&] {
-                            if (video_stream) {
-                                video_stream->send(data, format_desc, packet_cb);
+                            if (video) {
+                                video->send(data, format_desc, packet_cb);
                             }
                         },
                         [&] {
-                            if (audio_stream) {
-                                audio_stream->send(data, format_desc, packet_cb);
+                            if (audio) {
+                                audio->send(data, format_desc, packet_cb);
                             }
                         });
+                    if (realtime_) {
+                        packet_buffer.push({nullptr, false});
+                    }
                     graph_->set_value("frame-time", frame_timer.elapsed() * format_desc.fps * 0.5);
 
                     if (!std::get<0>(data)) {
-                        packet_buffer.push(nullptr);
+                        packet_buffer.push({nullptr, true});
                         break;
                     }
                 }
@@ -611,6 +779,57 @@ struct ffmpeg_consumer : public core::frame_consumer
     }
 
     std::wstring print() const override { return L"ffmpeg[" + u16(path_) + L"]"; }
+
+    // e.g. "ffmpeg[udp://...] audio streams: 4 x libopus stereo 48k, frame 480, padding 120"
+    void log_streams(const std::optional<StreamGroup>& video, const std::optional<StreamGroup>& audio) const
+    {
+        for (const auto* group : {video ? &*video : nullptr, audio ? &*audio : nullptr}) {
+            if (!group) {
+                continue;
+            }
+
+            std::vector<std::pair<std::string, int>> summary;
+            for (auto& stream : group->streams) {
+                auto description = describe(stream);
+                if (!summary.empty() && summary.back().first == description) {
+                    summary.back().second += 1;
+                } else {
+                    summary.emplace_back(std::move(description), 1);
+                }
+            }
+
+            std::vector<std::string> parts;
+            for (auto& p : summary) {
+                parts.push_back(std::to_string(p.second) + " x " + p.first);
+            }
+
+            CASPAR_LOG(info) << print()
+                             << (group->type == AVMEDIA_TYPE_VIDEO ? L" video streams: " : L" audio streams: ")
+                             << u16(boost::join(parts, "; "));
+        }
+    }
+
+    static std::string describe(const Stream& stream)
+    {
+        const auto& enc         = *stream.enc;
+        std::string description = stream.codec->name;
+
+        if (stream.codec->type == AVMEDIA_TYPE_VIDEO) {
+            description += " " + std::to_string(enc.width) + "x" + std::to_string(enc.height) + " " +
+                           (boost::format("%.3g") % av_q2d(enc.framerate)).str() + "fps";
+        } else {
+            description += " " + describe_channel_layout(enc.ch_layout) + " " +
+                           (boost::format("%g") % (enc.sample_rate / 1000.0)).str() + "k";
+            if (enc.frame_size > 0) {
+                description += ", frame " + std::to_string(enc.frame_size);
+            }
+            if (enc.initial_padding > 0) {
+                description += ", padding " + std::to_string(enc.initial_padding);
+            }
+        }
+
+        return description;
+    }
 
     std::wstring name() const override { return L"ffmpeg"; }
 
